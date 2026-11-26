@@ -10,6 +10,7 @@ const { sendWhatsApp, hasTwilio } = require('./lib/notify');
 const { sendPush, hasVapid, hasFirebase } = require('./lib/push');
 const { sendEmail, hasEmail } = require('./lib/email');
 const {
+  normalizeWeekStart,
   taskDateLabel,
   assignedMessage,
   statusChangedMessage,
@@ -502,13 +503,16 @@ function isAuthorizedCron(req) {
   return req.get('authorization') === `Bearer ${secret}`;
 }
 
-function currentMondayISO() {
-  const d = new Date();
-  const day = d.getUTCDay(); // 0 = Sun
-  const diff = day === 0 ? -6 : 1 - day;
-  d.setUTCDate(d.getUTCDate() + diff);
-  d.setUTCHours(0, 0, 0, 0);
-  return d.toISOString().slice(0, 10);
+// "Today" for digests is the team's local date (Botswana, UTC+2), not UTC.
+const PLANNER_TIMEZONE = process.env.PLANNER_TIMEZONE || 'Africa/Gaborone';
+
+function localToday() {
+  const iso = new Intl.DateTimeFormat('en-CA', { timeZone: PLANNER_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .format(new Date());
+  const date = new Date(`${iso}T00:00:00Z`);
+  const dayIndex = (date.getUTCDay() + 6) % 7; // 0 = Mon .. 6 = Sun
+  date.setUTCDate(date.getUTCDate() - dayIndex);
+  return { mondayISO: date.toISOString().slice(0, 10), dayIndex };
 }
 
 async function runDigest(db, weekStart, { weekly, todayIndex }) {
@@ -520,22 +524,25 @@ async function runDigest(db, weekStart, { weekly, todayIndex }) {
     const wantsEmail = member.emailNotifications && EMAIL_RE.test(member.email || '');
     if (!member.phone && !subs.length && !wantsEmail) continue;
 
-    const tasks = db.tasks.filter(
-      (t) => t.assigneeId === member.id && t.weekStart === weekStart && (weekly || t.day === todayIndex)
+    const periodTasks = db.tasks.filter(
+      (t) => normalizeWeekStart(t.weekStart) === weekStart && (weekly || t.day === todayIndex)
     );
+    const tasks = periodTasks.filter((t) => t.assigneeId === member.id);
+    const teamTasks = periodTasks.filter((t) => t.assigneeId !== member.id);
+    const options = { weekly, teamTasks, members: db.members };
 
     if (wantsEmail) {
       const subject = weekly ? 'Your week ahead on the planner' : "Today's planner activities";
-      const result = await sendEmail(member.email, subject, digestMessage(member, tasks, { weekly }));
+      const result = await sendEmail(member.email, subject, digestMessage(member, tasks, options));
       results.push({ member: member.name, channel: 'email', ...result });
     }
 
     if (member.phone) {
-      const result = await sendWhatsApp(member.phone, digestMessage(member, tasks, { weekly }));
+      const result = await sendWhatsApp(member.phone, digestMessage(member, tasks, options));
       results.push({ member: member.name, channel: 'whatsapp', ...result });
     }
     if (subs.length) {
-      const dead = await pushToMember(db, member.id, pushDigest(tasks, { weekly }));
+      const dead = await pushToMember(db, member.id, pushDigest(tasks, options));
       deadEndpoints.push(...dead);
       results.push({ member: member.name, channel: 'push', sent: subs.length - dead.length });
     }
@@ -552,8 +559,7 @@ app.get('/api/cron/daily-digest', async (req, res) => {
   if (!isAuthorizedCron(req)) return res.status(401).end();
 
   const db = await readDB();
-  const weekStart = currentMondayISO();
-  const todayIndex = (new Date().getUTCDay() + 6) % 7; // 0 = Mon .. 6 = Sun
+  const { mondayISO: weekStart, dayIndex: todayIndex } = localToday();
 
   const results = await runDigest(db, weekStart, { weekly: false, todayIndex });
   res.json({ sent: results.length, results });
@@ -563,7 +569,7 @@ app.get('/api/cron/weekly-digest', async (req, res) => {
   if (!isAuthorizedCron(req)) return res.status(401).end();
 
   const db = await readDB();
-  const weekStart = currentMondayISO();
+  const { mondayISO: weekStart } = localToday();
 
   const results = await runDigest(db, weekStart, { weekly: true });
   res.json({ sent: results.length, results });
